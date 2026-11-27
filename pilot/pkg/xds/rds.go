@@ -18,6 +18,7 @@ import (
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/networking/core"
+	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/util/sets"
 )
@@ -55,6 +56,9 @@ var skippedRdsConfigs = func() sets.Set[kind.Kind] {
 
 // rdsConfigKindRelevant reports whether a single config update is relevant to RDS generation for proxy.
 func rdsConfigKindRelevant(config model.ConfigKey, proxy *model.Proxy) bool {
+	if config.Kind == kind.EnvoyFilter {
+		return proxy.EnvoyFilterAffects(config, v3.RouteType)
+	}
 	if config.Kind == kind.AuthorizationPolicy && proxy.Type == model.Router &&
 		features.EnableGatewayAPIHTTPRouteAuth {
 		// An AuthorizationPolicy can target an HTTPRoute, attaching RBAC config to individual

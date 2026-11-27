@@ -48,6 +48,7 @@ var (
 		kind.Endpoints,
 		kind.ServiceEntry,
 		kind.DNSName,
+		kind.EnvoyFilter,
 		kind.VirtualService,
 		kind.DestinationRule,
 		kind.Sidecar,
@@ -57,7 +58,6 @@ var (
 	// clusterScopedKnownConfigTypes includes configs when they are in root namespace,
 	// they will be applied to all namespaces within the cluster.
 	clusterScopedKnownConfigTypes = sets.New(
-		kind.EnvoyFilter,
 		kind.AuthorizationPolicy,
 		kind.RequestAuthentication,
 		kind.WasmPlugin,
@@ -191,6 +191,11 @@ type SidecarScope struct {
 	destinationRules        map[host.Name][]*ConsolidatedDestRule
 	destinationRulesByNames map[types.NamespacedName]*config.Config
 
+	// EnvoyFilter candidates from the mesh root and config namespace. Workload attachment
+	// is checked at lookup because proxies with different labels can share this scope.
+	envoyFilters  map[ConfigKey]*EnvoyFilterWrapper
+	rootNamespace string
+
 	// AuthnPolicies contains the PeerAuthentication policies relevant to this sidecar scope.
 	// It only includes policies from the root namespace, the config namespace, and namespaces
 	// from which services have been imported.
@@ -296,6 +301,8 @@ func DefaultSidecarScopeForGateway(ps *PushContext, configNamespace string) *Sid
 		destinationRulesByNames: make(map[types.NamespacedName]*config.Config),
 		servicesByHostname:      make(map[host.Name]*Service, len(services)),
 		Version:                 ps.PushVersion,
+		rootNamespace:           ps.Mesh.GetRootNamespace(),
+		envoyFilters:            ps.envoyFiltersForScope(configNamespace),
 	}
 
 	servicesAdded := make(map[host.Name]sidecarServiceIndex)
@@ -362,6 +369,8 @@ func convertToSidecarScope(ps *PushContext, sidecarConfig *config.Config, config
 		servicesByHostname: make(map[host.Name]*Service),
 		configDependencies: make(sets.Set[ConfigHash]),
 		Version:            ps.PushVersion,
+		rootNamespace:      ps.Mesh.GetRootNamespace(),
+		envoyFilters:       ps.envoyFiltersForScope(configNamespace),
 	}
 	var sidecar *networking.Sidecar
 	if sidecarConfig != nil {
@@ -782,6 +791,8 @@ func (sc *SidecarScope) DependsOnConfig(config ConfigKey, rootNs string) bool {
 	}
 
 	switch config.Kind {
+	case kind.EnvoyFilter:
+		return sc.envoyFilters[config] != nil
 	case kind.Endpoints:
 		// Only EDS uses endpoints, and only those of the merged service for the hostname.
 		if svc := sc.servicesByHostname[host.Name(config.Name)]; svc != nil && svc.Attributes.Namespace == config.Namespace {

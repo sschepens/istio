@@ -25,6 +25,7 @@ import (
 	"istio.io/istio/pilot/pkg/model/credentials"
 	"istio.io/istio/pilot/pkg/networking/core"
 	"istio.io/istio/pilot/pkg/util/protoconv"
+	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pkg/cluster"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/util/sets"
@@ -46,7 +47,9 @@ func ecdsNeedsPush(req *model.PushRequest, proxy *model.Proxy) bool {
 	for config := range req.ConfigsUpdated {
 		switch config.Kind {
 		case kind.EnvoyFilter:
-			return true
+			if proxy.EnvoyFilterAffects(config, v3.ExtensionConfigurationType) {
+				return true
+			}
 		case kind.TrafficExtension:
 			return true
 		case kind.Secret:
@@ -59,12 +62,14 @@ func ecdsNeedsPush(req *model.PushRequest, proxy *model.Proxy) bool {
 // onlyReferencedConfigsUpdated indicates whether the PushRequest
 // has ONLY referenced resource in ConfigUpdates. For example ONLY
 // secret is updated that may be referred by TrafficExtension.
-func onlyReferencedConfigsUpdated(req *model.PushRequest) bool {
+func onlyReferencedConfigsUpdated(req *model.PushRequest, proxy *model.Proxy) bool {
 	referencedConfigUpdated := false
 	for config := range req.ConfigsUpdated {
 		switch config.Kind {
 		case kind.EnvoyFilter:
-			return false
+			if proxy.EnvoyFilterAffects(config, v3.ExtensionConfigurationType) {
+				return false
+			}
 		case kind.TrafficExtension:
 			return false
 		case kind.Secret:
@@ -85,7 +90,7 @@ func (e *EcdsGenerator) Generate(proxy *model.Proxy, w *model.WatchedResource, r
 	// When referenced configs are ONLY updated (like secret update), we should push
 	// if the referenced config is relevant for ECDS. A secret update is relevant
 	// only if it is referred via WASM plugin.
-	if onlyReferencedConfigsUpdated(req) {
+	if onlyReferencedConfigsUpdated(req, proxy) {
 		updatedSecrets := model.ConfigsOfKind(req.ConfigsUpdated, kind.Secret)
 		needsPush := false
 		for _, sr := range wasmSecrets {

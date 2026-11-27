@@ -18,6 +18,7 @@ import (
 	"istio.io/istio/pilot/pkg/features"
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/networking/core"
+	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/jwt"
 	"istio.io/istio/pkg/slices"
@@ -90,6 +91,11 @@ func cdsNeedsPush(req *model.PushRequest, proxy *model.Proxy) (*model.PushReques
 		// Check if all updates are ServiceEntry (headless endpoint marker)
 		if config.Kind != kind.ServiceEntry {
 			headlessOnly = false
+		}
+
+		if config.Kind == kind.EnvoyFilter && !proxy.EnvoyFilterAffects(config, v3.ClusterType) {
+			filtered = true
+			continue
 		}
 
 		// Ambient east-west gateways merge Gateway resources like routers do, and their AUTO_PASSTHROUGH

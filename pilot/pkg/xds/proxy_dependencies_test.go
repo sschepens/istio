@@ -19,6 +19,7 @@ import (
 	"testing"
 
 	envoycore "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"istio.io/api/label"
 	mesh "istio.io/api/mesh/v1alpha1"
@@ -159,7 +160,7 @@ func TestGatewayScopeDependencies(t *testing.T) {
 	})
 
 	for _, k := range []kind.Kind{
-		kind.EnvoyFilter, kind.RequestAuthentication, kind.AuthorizationPolicy,
+		kind.RequestAuthentication, kind.AuthorizationPolicy,
 		kind.Telemetry, kind.TrafficExtension, kind.WasmPlugin,
 	} {
 		for _, ns := range []string{rootNamespace, gatewayNamespace, "unrelated"} {
@@ -584,7 +585,7 @@ func TestProxyNeedsPush(t *testing.T) {
 	}
 
 	sidecarNamespaceScopeTypes := []kind.Kind{
-		kind.EnvoyFilter, kind.AuthorizationPolicy, kind.RequestAuthentication, kind.WasmPlugin, kind.TrafficExtension,
+		kind.AuthorizationPolicy, kind.RequestAuthentication, kind.WasmPlugin, kind.TrafficExtension,
 	}
 	for _, k := range sidecarNamespaceScopeTypes {
 		cases = append(
@@ -1432,5 +1433,150 @@ spec:
 			})
 			assert.Equal(t, needsPush, tt.want, fmt.Sprintf("nds=%v %v", nds, tt.key))
 		}
+	}
+}
+
+func TestEnvoyFilterPushScope(t *testing.T) {
+	test.SetForTest(t, &features.EnableDeltaRDS, true)
+	const ns = "workloads"
+	key := model.ConfigKey{Kind: kind.EnvoyFilter, Name: "patch", Namespace: "root"}
+	filter := func(target networking.EnvoyFilter_ApplyTo, context networking.EnvoyFilter_PatchContext) config.Config {
+		return config.Config{
+			Meta: config.Meta{GroupVersionKind: gvk.EnvoyFilter, Namespace: key.Namespace, Name: key.Name},
+			Spec: &networking.EnvoyFilter{
+				WorkloadSelector: &networking.WorkloadSelector{Labels: map[string]string{"app": "a"}},
+				ConfigPatches: []*networking.EnvoyFilter_EnvoyConfigObjectPatch{{
+					ApplyTo: target,
+					Match:   &networking.EnvoyFilter_EnvoyConfigObjectMatch{Context: context},
+					Patch: &networking.EnvoyFilter_Patch{Operation: networking.EnvoyFilter_Patch_ADD,
+						Value: &structpb.Struct{Fields: map[string]*structpb.Value{"name": structpb.NewStringValue("example")}},
+					},
+				}},
+			},
+		}
+	}
+	snapshot := func(configs ...config.Config) *core.ConfigGenTest {
+		return core.NewConfigGenTest(t, core.TestOptions{
+			MeshConfig: &mesh.MeshConfig{RootNamespace: key.Namespace}, Configs: configs,
+		})
+	}
+	check := func(t *testing.T, req *model.PushRequest, p *model.Proxy, want ...string) {
+		t.Helper()
+		relevant, needsPush := DefaultProxyNeedsPush(p, req)
+		assert.Equal(t, needsPush, len(want) > 0)
+		assert.Equal(t, relevant.ConfigsUpdated.Contains(key), len(want) > 0)
+		_, cds := cdsNeedsPush(req, p)
+		got := sets.New[string]()
+		for typ, needed := range map[string]bool{
+			v3.ClusterType: cds, v3.ListenerType: ldsNeedsPush(p, req), v3.RouteType: RdsNeedsPush(req, p),
+			v3.ExtensionConfigurationType: ecdsNeedsPush(req, p), v3.EndpointType: edsNeedsPush(req, p),
+		} {
+			if needed {
+				got.Insert(typ)
+			}
+		}
+		assert.Equal(t, got, sets.New(want...))
+	}
+
+	empty := snapshot()
+	cluster := snapshot(filter(networking.EnvoyFilter_CLUSTER, networking.EnvoyFilter_ANY))
+	outbound := snapshot(filter(networking.EnvoyFilter_HTTP_ROUTE, networking.EnvoyFilter_SIDECAR_OUTBOUND))
+	inline := snapshot(filter(networking.EnvoyFilter_VIRTUAL_HOST, networking.EnvoyFilter_SIDECAR_INBOUND))
+	listener := snapshot(filter(networking.EnvoyFilter_HTTP_FILTER, networking.EnvoyFilter_ANY))
+	extension := snapshot(filter(networking.EnvoyFilter_EXTENSION_CONFIG, networking.EnvoyFilter_ANY))
+	reselected := filter(networking.EnvoyFilter_CLUSTER, networking.EnvoyFilter_ANY)
+	reselected.Spec.(*networking.EnvoyFilter).WorkloadSelector.Labels["app"] = "b"
+
+	for _, step := range []struct {
+		name          string
+		before, after *core.ConfigGenTest
+		wantA, wantB  []string
+	}{
+		{"add cluster patch", empty, cluster, []string{v3.ClusterType}, nil},
+		{"replace with outbound route", cluster, outbound, []string{v3.ClusterType, v3.RouteType}, nil},
+		{"replace with inline route", outbound, inline, []string{v3.ListenerType, v3.RouteType}, nil},
+		{"add inline route", empty, inline, []string{v3.ListenerType}, nil},
+		{"add outbound route", empty, outbound, []string{v3.RouteType}, nil},
+		{"add HTTP filter", empty, listener, []string{v3.ListenerType}, nil},
+		{"replace with extension", listener, extension, []string{v3.ListenerType, v3.ExtensionConfigurationType}, nil},
+		{"delete extension", extension, empty, []string{v3.ExtensionConfigurationType}, nil},
+		{"change selector", cluster, snapshot(reselected), []string{v3.ClusterType}, []string{v3.ClusterType}},
+	} {
+		t.Run(step.name, func(t *testing.T) {
+			// Both proxies use the same namespace scope, but match different selectors.
+			proxy := step.before.SetupProxy(&model.Proxy{ConfigNamespace: ns, Labels: map[string]string{"app": "a"}})
+			other := step.before.SetupProxy(&model.Proxy{ConfigNamespace: ns, Labels: map[string]string{"app": "b"}})
+			req := &model.PushRequest{Push: model.NewPushContext(), ConfigsUpdated: sets.New(key)}
+			req.Push.InitContext(step.after.Env(), step.before.PushContext(), req)
+			server := DiscoveryServer{Env: step.after.Env()}
+			server.computeProxyState(proxy, req)
+			server.computeProxyState(other, req)
+			assert.Equal(t, proxy.SidecarScope == other.SidecarScope, true)
+			assert.Equal(t, proxy.PrevSidecarScope == other.PrevSidecarScope, true)
+			check(t, req, proxy, step.wantA...)
+			check(t, req, other, step.wantB...)
+		})
+	}
+
+	t.Run("local filter refreshes only its namespace", func(t *testing.T) {
+		sidecar := config.Config{
+			Meta: config.Meta{GroupVersionKind: gvk.Sidecar, Namespace: ns, Name: "sidecar"},
+			Spec: &networking.Sidecar{},
+		}
+		local := filter(networking.EnvoyFilter_CLUSTER, networking.EnvoyFilter_ANY)
+		local.Namespace = ns
+		localKey := model.ConfigKey{Kind: kind.EnvoyFilter, Namespace: ns, Name: local.Name}
+		before := snapshot(sidecar)
+		after := snapshot(sidecar, local)
+		current := model.NewPushContext()
+		req := &model.PushRequest{Push: current, ConfigsUpdated: sets.New(localKey)}
+		for _, typ := range []model.NodeType{model.SidecarProxy, model.Router, model.Waypoint} {
+			before.SetupProxy(&model.Proxy{Type: typ, ConfigNamespace: "other"})
+		}
+		current.InitContext(after.Env(), before.PushContext(), req)
+		for _, typ := range []model.NodeType{model.SidecarProxy, model.Router, model.Waypoint} {
+			for _, namespace := range []string{ns, "other"} {
+				p := before.SetupProxy(&model.Proxy{Type: typ, ConfigNamespace: namespace, Labels: map[string]string{"app": "a"}})
+				p.SetSidecarScope(current)
+				assert.Equal(t, p.SidecarScope == p.PrevSidecarScope, namespace != ns)
+				assert.Equal(t, p.SidecarScope.DependsOnConfig(localKey, key.Namespace), namespace == ns)
+				assert.Equal(t, p.PrevSidecarScope.DependsOnConfig(localKey, key.Namespace), false)
+			}
+		}
+	})
+
+	t.Run("coalesced service update", func(t *testing.T) {
+		service := model.ConfigKey{Kind: kind.ServiceEntry, Namespace: ns, Name: "service"}
+		req := &model.PushRequest{Push: listener.PushContext(), ConfigsUpdated: sets.New(key, service)}
+		proxy := listener.SetupProxy(&model.Proxy{ConfigNamespace: ns, Labels: map[string]string{"app": "a"}})
+		cds, needed := cdsNeedsPush(req, proxy)
+		assert.Equal(t, needed, true)
+		assert.Equal(t, cds.ConfigsUpdated, sets.New(service))
+		rds, needed := rdsNeedsPush(req, proxy)
+		assert.Equal(t, needed, true)
+		assert.Equal(t, rds.ConfigsUpdated, sets.New(service))
+		assert.Equal(t, req.ConfigsUpdated, sets.New(service, key))
+	})
+}
+
+func TestEnvoyFilterReferencedServicePush(t *testing.T) {
+	test.SetForTest(t, &features.FilterGatewayClusterConfig, true)
+	key := model.ConfigKey{Kind: kind.EnvoyFilter, Namespace: "default", Name: "ref"}
+	cg := core.NewConfigGenTest(t, core.TestOptions{Configs: []config.Config{{
+		Meta: config.Meta{
+			GroupVersionKind: gvk.EnvoyFilter, Namespace: key.Namespace, Name: key.Name,
+			Annotations: map[string]string{"envoyfilter.istio.io/referenced-services": "backend.example.org"},
+		},
+		Spec: &networking.EnvoyFilter{},
+	}}})
+	for _, typ := range []model.NodeType{model.Router, model.Waypoint, model.SidecarProxy} {
+		t.Run(string(typ), func(t *testing.T) {
+			proxy := cg.SetupProxy(&model.Proxy{Type: typ, ConfigNamespace: key.Namespace})
+			req := &model.PushRequest{Push: cg.PushContext(), ConfigsUpdated: sets.New(key)}
+			_, needed := cdsNeedsPush(req, proxy)
+			assert.Equal(t, needed, typ != model.SidecarProxy)
+			assert.Equal(t, RdsNeedsPush(req, proxy), false)
+			assert.Equal(t, ldsNeedsPush(proxy, req), false)
+		})
 	}
 }

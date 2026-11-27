@@ -133,6 +133,7 @@ var _ model.XdsDeltaResourceGenerator = &EdsGenerator{}
 
 // Map of all configs that do not impact EDS
 var skippedEdsConfigs = sets.New(
+	kind.EnvoyFilter,
 	kind.Gateway,
 	kind.VirtualService,
 	kind.WorkloadGroup,

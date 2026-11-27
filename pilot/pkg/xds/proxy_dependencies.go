@@ -109,6 +109,9 @@ func proxyDependentOnConfig(proxy *model.Proxy, config model.ConfigKey, push *mo
 		// fallthrough to the standard sidecar proxy dependency check.
 		fallthrough
 	case model.SidecarProxy:
+		if config.Kind == kind.EnvoyFilter && proxy.SidecarScope != nil {
+			return proxy.SidecarScope.EnvoyFilterForProxy(config, proxy) != nil || proxy.PrevSidecarScope.EnvoyFilterForProxy(config, proxy) != nil
+		}
 		if proxy.SidecarScope.DependsOnConfig(config, push.Mesh.RootNamespace) {
 			return true
 		} else if proxy.PrevSidecarScope != nil && proxy.PrevSidecarScope.DependsOnConfig(config, push.Mesh.RootNamespace) {

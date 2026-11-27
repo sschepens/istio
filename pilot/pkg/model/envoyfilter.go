@@ -28,9 +28,12 @@ import (
 
 	networking "istio.io/api/networking/v1alpha3"
 	"istio.io/api/type/v1beta1"
+	"istio.io/istio/pilot/pkg/features"
+	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pkg/config"
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/labels"
+	"istio.io/istio/pkg/config/schema/gvk"
 	"istio.io/istio/pkg/config/xds"
 	"istio.io/istio/pkg/util/sets"
 )
@@ -159,6 +162,9 @@ func convertToEnvoyFilterWrapper(local *config.Config) *EnvoyFilterWrapper {
 	// Note: sidecar use cases should make sure to use Sidecar to include them; this will not override exclusions by sidecar
 	svcRefs := local.Annotations["envoyfilter.istio.io/referenced-services"]
 	for _, ref := range strings.Split(svcRefs, ",") {
+		if ref == "" {
+			continue
+		}
 		ns, h, ok := strings.Cut(ref, "/")
 		if ok {
 			if out.ReferencedNamespacedServices == nil {
@@ -261,6 +267,73 @@ func convertToEnvoyFilterWrapper(local *config.Config) *EnvoyFilterWrapper {
 		out.Patches[cp.ApplyTo] = append(out.Patches[cp.ApplyTo], cpw)
 	}
 	return out
+}
+
+// EnvoyFilterAffects reports whether the changed filter can affect this xDS resource on the proxy.
+// Check both snapshots so deleting a filter, changing its selector, or replacing its patches
+// also removes its previous effects.
+func (proxy *Proxy) EnvoyFilterAffects(key ConfigKey, typeURL string) bool {
+	if proxy.SidecarScope == nil {
+		return true
+	}
+	return proxy.SidecarScope.EnvoyFilterForProxy(key, proxy).affects(proxy, typeURL) ||
+		proxy.PrevSidecarScope.EnvoyFilterForProxy(key, proxy).affects(proxy, typeURL)
+}
+
+// EnvoyFilterForProxy returns the named filter if it was visible in this scope and selects the proxy.
+func (sc *SidecarScope) EnvoyFilterForProxy(key ConfigKey, proxy *Proxy) *EnvoyFilterWrapper {
+	if sc == nil {
+		return nil
+	}
+	filter := sc.envoyFilters[key]
+	if filter == nil || !PolicyMatcherForProxy(proxy).WithRootNamespace(sc.rootNamespace).ShouldAttachPolicy(gvk.EnvoyFilter, filter.NamespacedName(), filter) {
+		return nil
+	}
+	return filter
+}
+
+func (efw *EnvoyFilterWrapper) affects(proxy *Proxy, typeURL string) bool {
+	if efw == nil {
+		return false
+	}
+	if typeURL == v3.ClusterType && (proxy.IsWaypointProxy() || (proxy.Type == Router && features.FilterGatewayClusterConfig)) &&
+		(len(efw.ReferencedServices) > 0 || len(efw.ReferencedNamespacedServices) > 0) {
+		return true
+	}
+	for applyTo, patches := range efw.Patches {
+		for _, patch := range patches {
+			if patchAffectsResource(applyTo, patch.Match.GetContext(), proxy.Type, typeURL) && proxyMatch(proxy, patch) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func patchAffectsResource(applyTo networking.EnvoyFilter_ApplyTo, context networking.EnvoyFilter_PatchContext, proxyType NodeType, typeURL string) bool {
+	// Extension configuration generation selects patches by name regardless of patch context.
+	if applyTo == networking.EnvoyFilter_EXTENSION_CONFIG {
+		return typeURL == v3.ExtensionConfigurationType
+	}
+	if context != networking.EnvoyFilter_ANY && (context == networking.EnvoyFilter_GATEWAY) != (proxyType == Router) {
+		return false
+	}
+
+	switch applyTo {
+	case networking.EnvoyFilter_CLUSTER:
+		return typeURL == v3.ClusterType
+	case networking.EnvoyFilter_LISTENER, networking.EnvoyFilter_LISTENER_FILTER, networking.EnvoyFilter_FILTER_CHAIN,
+		networking.EnvoyFilter_NETWORK_FILTER, networking.EnvoyFilter_HTTP_FILTER:
+		return typeURL == v3.ListenerType
+	case networking.EnvoyFilter_ROUTE_CONFIGURATION, networking.EnvoyFilter_VIRTUAL_HOST, networking.EnvoyFilter_HTTP_ROUTE:
+		if typeURL == v3.RouteType {
+			return context != networking.EnvoyFilter_SIDECAR_INBOUND
+		}
+		// Sidecars and waypoints inline inbound routes in their listeners.
+		return typeURL == v3.ListenerType && proxyType != Router && context != networking.EnvoyFilter_SIDECAR_OUTBOUND
+	default:
+		return false
+	}
 }
 
 func proxyMatch(proxy *Proxy, cp *EnvoyFilterConfigPatchWrapper) bool {

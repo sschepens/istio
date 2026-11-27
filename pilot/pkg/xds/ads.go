@@ -423,7 +423,7 @@ func (s *DiscoveryServer) computeProxyState(proxy *model.Proxy, request *model.P
 		shouldResetSidecarScope = true
 	} else {
 		push = request.Push
-		if request.Forced {
+		if request.Forced || recomputeLabels {
 			shouldResetSidecarScope = true
 		}
 		for conf := range request.ConfigsUpdated {
@@ -431,6 +431,10 @@ func (s *DiscoveryServer) computeProxyState(proxy *model.Proxy, request *model.P
 			// we intentionally skip kind.Endpoints here, as endpoints do not trigger sidecar scope computation.
 			case kind.ServiceEntry, kind.DestinationRule, kind.VirtualService, kind.PeerAuthentication, kind.Sidecar:
 				shouldResetSidecarScope = true
+			case kind.EnvoyFilter:
+				if conf.Namespace == proxy.ConfigNamespace || conf.Namespace == push.Mesh.GetRootNamespace() {
+					shouldResetSidecarScope = true
+				}
 			case kind.Gateway:
 				shouldResetGateway = true
 			case kind.Ingress:

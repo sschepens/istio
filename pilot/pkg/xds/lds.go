@@ -21,6 +21,7 @@ import (
 	"istio.io/istio/pilot/pkg/model"
 	"istio.io/istio/pilot/pkg/networking/core"
 	"istio.io/istio/pilot/pkg/util/protoconv"
+	v3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pkg/config/schema/kind"
 	"istio.io/istio/pkg/util/sets"
 )
@@ -106,6 +107,9 @@ func ldsNeedsPush(proxy *model.Proxy, req *model.PushRequest) bool {
 			// Check if all updates are ServiceEntry (headless endpoint marker); if so, and this is a
 			// headless-only update, none of them need to trigger a push on their own.
 			headlessOnly = false
+		}
+		if config.Kind == kind.EnvoyFilter && !proxy.EnvoyFilterAffects(config, v3.ListenerType) {
+			continue
 		}
 		if !skipped.Contains(config.Kind) {
 			if config.Kind == kind.PeerAuthentication && config.Namespace != proxy.ConfigNamespace &&

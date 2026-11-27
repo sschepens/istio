@@ -18,6 +18,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"math"
 	"sort"
 	"strings"
@@ -1562,9 +1563,10 @@ func (ps *PushContext) updateContext(
 	ps.initAmbient(env)
 
 	// Must be initialized in the end
-	// Sidecars need to be updated if services, virtual services, destination rules, or the sidecar configs change
 	if servicesChanged || virtualServicesChanged || destinationRulesChanged || authnChanged || sidecarsChanged {
 		ps.initSidecarScopes(env)
+	} else if envoyFiltersChanged {
+		ps.updateEnvoyFilterScopes(env, &oldPushContext.sidecarIndex, changedEnvoyFilters)
 	} else {
 		// new ADS connection may insert new entry to computedSidecarsByNamespace/gatewayDefaultSidecarsByNamespace.
 		oldPushContext.sidecarIndex.derivedSidecarMutex.RLock()
@@ -1952,8 +1954,26 @@ func (ps *PushContext) initDefaultExportMaps() {
 // with the proxy and derive listeners/routes/clusters based on the sidecar
 // scope.
 func (ps *PushContext) initSidecarScopes(env *Environment) {
-	rawSidecarConfigs := env.List(gvk.Sidecar, NamespaceAll)
+	sidecarConfigs := orderedSidecarConfigs(env.List(gvk.Sidecar, NamespaceAll))
 
+	// Hold reference root namespace's sidecar config
+	// Root namespace can have only one sidecar config object
+	// Currently we expect that it has no workloadSelectors
+	var rootNSConfig *config.Config
+	for i, sidecarConfig := range sidecarConfigs {
+		if sidecarConfig.Namespace == ps.Mesh.RootNamespace &&
+			sidecarConfig.Spec.(*networking.Sidecar).WorkloadSelector == nil {
+			rootNSConfig = &sidecarConfigs[i]
+			break
+		}
+	}
+	ps.sidecarIndex.meshRootSidecarConfig = rootNSConfig
+
+	ps.sidecarIndex.sidecarsByNamespace = make(map[string][]*SidecarScope)
+	ps.convertSidecarScopes(sidecarConfigs)
+}
+
+func orderedSidecarConfigs(rawSidecarConfigs []config.Config) []config.Config {
 	sortConfigByCreationTime(rawSidecarConfigs)
 
 	sidecarConfigs := make([]config.Config, 0, len(rawSidecarConfigs))
@@ -1971,22 +1991,46 @@ func (ps *PushContext) initSidecarScopes(env *Environment) {
 			sidecarConfigs = append(sidecarConfigs, sidecarConfig)
 		}
 	}
+	return sidecarConfigs
+}
 
-	// Hold reference root namespace's sidecar config
-	// Root namespace can have only one sidecar config object
-	// Currently we expect that it has no workloadSelectors
-	var rootNSConfig *config.Config
-	for i, sidecarConfig := range sidecarConfigs {
-		if sidecarConfig.Namespace == ps.Mesh.RootNamespace &&
-			sidecarConfig.Spec.(*networking.Sidecar).WorkloadSelector == nil {
-			rootNSConfig = &sidecarConfigs[i]
-			break
+// updateEnvoyFilterScopes retains scopes outside the changed namespaces. Derived scopes in an
+// affected namespace will be recreated on demand, just like they are after a Sidecar update.
+func (ps *PushContext) updateEnvoyFilterScopes(env *Environment, old *sidecarIndex, changed sets.Set[types.NamespacedName]) {
+	namespaces := sets.New[string]()
+	for key := range changed {
+		if key.Namespace == ps.Mesh.GetRootNamespace() {
+			ps.initSidecarScopes(env)
+			return
+		}
+		namespaces.Insert(key.Namespace)
+	}
+
+	ps.sidecarIndex.meshRootSidecarConfig = old.meshRootSidecarConfig
+	for ns, scopes := range old.sidecarsByNamespace {
+		if namespaces.Contains(ns) {
+			ps.convertSidecarScopes(orderedSidecarConfigs(env.List(gvk.Sidecar, ns)))
+		} else {
+			ps.sidecarIndex.sidecarsByNamespace[ns] = scopes
 		}
 	}
-	ps.sidecarIndex.meshRootSidecarConfig = rootNSConfig
-
-	ps.sidecarIndex.sidecarsByNamespace = make(map[string][]*SidecarScope)
-	ps.convertSidecarScopes(sidecarConfigs)
+	old.derivedSidecarMutex.RLock()
+	defer old.derivedSidecarMutex.RUnlock()
+	for ns, scope := range old.meshRootSidecarsByNamespace {
+		if !namespaces.Contains(ns) {
+			ps.sidecarIndex.meshRootSidecarsByNamespace[ns] = scope
+		}
+	}
+	for ns, scope := range old.defaultSidecarsByNamespace {
+		if !namespaces.Contains(ns) {
+			ps.sidecarIndex.defaultSidecarsByNamespace[ns] = scope
+		}
+	}
+	for key, scope := range old.sidecarsForGatewaysByGatewayScope {
+		if !namespaces.Contains(key.Namespace) {
+			ps.sidecarIndex.sidecarsForGatewaysByGatewayScope[key] = scope
+		}
+	}
 }
 
 func (ps *PushContext) convertSidecarScopes(sidecarConfigs []config.Config) {
@@ -2372,19 +2416,12 @@ type MergedEnvoyFilterWrapper struct {
 // EnvoyFilters return the merged EnvoyFilterWrapper of a proxy
 func (ps *PushContext) EnvoyFilters(proxy *Proxy) *MergedEnvoyFilterWrapper {
 	var matchedEnvoyFilters []*EnvoyFilterWrapper
-	// EnvoyFilters supports inheritance (global ones plus namespace local ones).
-	// First get all the filter configs from the config root namespace
-	// and then add the ones from proxy's own namespace
-	if ps.Mesh.RootNamespace != "" {
-		matchedEnvoyFilters = ps.getMatchedEnvoyFilters(proxy, ps.Mesh.RootNamespace)
+	matcher := PolicyMatcherForProxy(proxy).WithRootNamespace(ps.Mesh.GetRootNamespace())
+	for efw := range ps.visibleEnvoyFilters(proxy.ConfigNamespace) {
+		if matcher.ShouldAttachPolicy(gvk.EnvoyFilter, efw.NamespacedName(), efw) {
+			matchedEnvoyFilters = append(matchedEnvoyFilters, efw)
+		}
 	}
-
-	// To prevent duplicate envoyfilters in case root namespace equals proxy's namespace
-	if proxy.ConfigNamespace != ps.Mesh.RootNamespace {
-		matched := ps.getMatchedEnvoyFilters(proxy, proxy.ConfigNamespace)
-		matchedEnvoyFilters = append(matchedEnvoyFilters, matched...)
-	}
-
 	sort.Slice(matchedEnvoyFilters, func(i, j int) bool {
 		ifilter := matchedEnvoyFilters[i]
 		jfilter := matchedEnvoyFilters[j]
@@ -2428,17 +2465,35 @@ func (ps *PushContext) EnvoyFilters(proxy *Proxy) *MergedEnvoyFilterWrapper {
 	return out
 }
 
-// if there is no workload selector, the config applies to all workloads
-// if there is a workload selector, check for matching workload labels
-func (ps *PushContext) getMatchedEnvoyFilters(proxy *Proxy, namespaces string) []*EnvoyFilterWrapper {
-	matchedEnvoyFilters := make([]*EnvoyFilterWrapper, 0)
-	matcher := PolicyMatcherForProxy(proxy).WithRootNamespace(ps.Mesh.GetRootNamespace())
-	for _, efw := range ps.envoyFiltersByNamespace[namespaces] {
-		if matcher.ShouldAttachPolicy(gvk.EnvoyFilter, efw.NamespacedName(), efw) {
-			matchedEnvoyFilters = append(matchedEnvoyFilters, efw)
+func (ps *PushContext) visibleEnvoyFilters(namespace string) iter.Seq[*EnvoyFilterWrapper] {
+	return func(yield func(*EnvoyFilterWrapper) bool) {
+		root := ps.Mesh.GetRootNamespace()
+		var visible [2][]*EnvoyFilterWrapper
+		if root != "" {
+			visible[0] = ps.envoyFiltersByNamespace[root]
+		}
+		if namespace != root {
+			visible[1] = ps.envoyFiltersByNamespace[namespace]
+		}
+		for _, filters := range visible {
+			for _, filter := range filters {
+				if !yield(filter) {
+					return
+				}
+			}
 		}
 	}
-	return matchedEnvoyFilters
+}
+
+func (ps *PushContext) envoyFiltersForScope(namespace string) map[ConfigKey]*EnvoyFilterWrapper {
+	var filters map[ConfigKey]*EnvoyFilterWrapper
+	for filter := range ps.visibleEnvoyFilters(namespace) {
+		if filters == nil {
+			filters = make(map[ConfigKey]*EnvoyFilterWrapper)
+		}
+		filters[ConfigKey{Kind: kind.EnvoyFilter, Namespace: filter.Namespace, Name: filter.Name}] = filter
+	}
+	return filters
 }
 
 // HasEnvoyFilters checks if an EnvoyFilter exists with the given name at the given namespace.
