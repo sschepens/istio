@@ -192,13 +192,11 @@ func validateMetadata(f ValidateFunc) ValidateFunc {
 		if _, f := config.Annotations[constants.AlwaysReject]; f {
 			return nil, fmt.Errorf("%q annotation found, rejecting", constants.AlwaysReject)
 		}
-		if _, f := config.Annotations[constants.InternalParentNamespace]; f {
-			// This internal annotation escalations privileges; ban it from use for external resources.
-			return nil, fmt.Errorf("%q annotation found, this may not be set by users", constants.InternalParentNamespace)
-		}
-		if _, f := config.Annotations[constants.InternalParentNames]; f {
-			// This internal annotation escalations privileges; ban it from use for external resources.
-			return nil, fmt.Errorf("%q annotation found, this may not be set by users", constants.InternalParentNames)
+		for _, a := range constants.UserForbiddenInternalAnnotations {
+			if _, f := config.Annotations[a]; f {
+				// These internal annotations escalate privileges; ban them from use for external resources.
+				return nil, fmt.Errorf("%q annotation found, this may not be set by users", a)
+			}
 		}
 		return f(config)
 	}
@@ -384,54 +382,61 @@ func ValidateUnixAddress(addr string) error {
 }
 
 // ValidateGateway checks gateway specifications
-var ValidateGateway = RegisterValidateFunc("ValidateGateway",
-	func(cfg config.Config) (Warning, error) {
-		name := cfg.Name
+var ValidateGateway = RegisterValidateFunc("ValidateGateway", validateGatewayUnwrapped)
 
-		// Check if this was converted from a k8s gateway-api resource
-		gatewaySemantics := cfg.Annotations[constants.InternalGatewaySemantics] == constants.GatewaySemanticsGateway
+// validateGatewayUnwrapped contains the actual Gateway validation logic, without the
+// validateMetadata wrapping (which bans internal-only annotations such as
+// InternalGatewaySemantics from user input). It is split out for tests that need to validate
+// Gateway configs carrying internally-generated annotations, simulating output of the
+// k8s gateway-api controller rather than user-submitted input. Production code should use
+// ValidateGateway instead, which rejects configs where those annotations were user-set.
+func validateGatewayUnwrapped(cfg config.Config) (Warning, error) {
+	name := cfg.Name
 
-		v := Validation{}
+	// Check if this was converted from a k8s gateway-api resource
+	gatewaySemantics := cfg.Annotations[constants.InternalGatewaySemantics] == constants.GatewaySemanticsGateway
 
-		// Gateway name must conform to the DNS label format (no dots)
-		if !labels.IsDNS1123Label(name) && !gatewaySemantics {
-			v = AppendValidation(v, fmt.Errorf("invalid gateway name: %q", name))
-		}
-		value, ok := cfg.Spec.(*networking.Gateway)
-		if !ok {
-			v = AppendValidation(v, fmt.Errorf("cannot cast to gateway: %#v", cfg.Spec))
-			return v.Unwrap()
-		}
+	v := Validation{}
 
-		if len(value.Servers) == 0 {
-			v = AppendValidation(v, fmt.Errorf("gateway must have at least one server"))
-		} else {
-			for _, server := range value.Servers {
-				v = AppendValidation(v, validateServer(server, gatewaySemantics))
-			}
-		}
-
-		// Ensure unique port names
-		portNames := make(map[string]bool)
-
-		for _, s := range value.Servers {
-			if s == nil {
-				v = AppendValidation(v, fmt.Errorf("server may not be nil"))
-				continue
-			}
-			if s.Port != nil {
-				if portNames[s.Port.Name] {
-					v = AppendValidation(v, fmt.Errorf("port names in servers must be unique: duplicate name %s", s.Port.Name))
-				}
-				portNames[s.Port.Name] = true
-				if !protocol.Parse(s.Port.Protocol).IsHTTP() && s.GetTls().GetHttpsRedirect() {
-					v = AppendValidation(v, WrapWarning(fmt.Errorf("tls.httpsRedirect should only be used with http servers")))
-				}
-			}
-		}
-
+	// Gateway name must conform to the DNS label format (no dots)
+	if !labels.IsDNS1123Label(name) && !gatewaySemantics {
+		v = AppendValidation(v, fmt.Errorf("invalid gateway name: %q", name))
+	}
+	value, ok := cfg.Spec.(*networking.Gateway)
+	if !ok {
+		v = AppendValidation(v, fmt.Errorf("cannot cast to gateway: %#v", cfg.Spec))
 		return v.Unwrap()
-	})
+	}
+
+	if len(value.Servers) == 0 {
+		v = AppendValidation(v, fmt.Errorf("gateway must have at least one server"))
+	} else {
+		for _, server := range value.Servers {
+			v = AppendValidation(v, validateServer(server, gatewaySemantics))
+		}
+	}
+
+	// Ensure unique port names
+	portNames := make(map[string]bool)
+
+	for _, s := range value.Servers {
+		if s == nil {
+			v = AppendValidation(v, fmt.Errorf("server may not be nil"))
+			continue
+		}
+		if s.Port != nil {
+			if portNames[s.Port.Name] {
+				v = AppendValidation(v, fmt.Errorf("port names in servers must be unique: duplicate name %s", s.Port.Name))
+			}
+			portNames[s.Port.Name] = true
+			if !protocol.Parse(s.Port.Protocol).IsHTTP() && s.GetTls().GetHttpsRedirect() {
+				v = AppendValidation(v, WrapWarning(fmt.Errorf("tls.httpsRedirect should only be used with http servers")))
+			}
+		}
+	}
+
+	return v.Unwrap()
+}
 
 func validateServer(server *networking.Server, gatewaySemantics bool) (v Validation) {
 	if server == nil {
@@ -1071,7 +1076,7 @@ func validateTrafficPolicy(configNamespace string, policy *networking.TrafficPol
 	}
 	if policy.OutlierDetection == nil && policy.ConnectionPool == nil &&
 		policy.LoadBalancer == nil && policy.Tls == nil && policy.PortLevelSettings == nil && policy.Tunnel == nil && policy.ProxyProtocol == nil &&
-		policy.RetryBudget == nil {
+		policy.RetryBudget == nil && policy.AdmissionControl == nil {
 		return WrapError(fmt.Errorf("traffic policy must have at least one field"))
 	}
 
@@ -1086,7 +1091,8 @@ func validateTrafficPolicy(configNamespace string, policy *networking.TrafficPol
 		validatePortTrafficPolicies(configNamespace, policy.PortLevelSettings),
 		validateTunnelSettings(policy.Tunnel),
 		validateProxyProtocol(policy.ProxyProtocol),
-		validateRetryBudget(policy.RetryBudget))
+		validateRetryBudget(policy.RetryBudget),
+		validateAdmissionControlPolicy(policy.AdmissionControl))
 }
 
 func validateRetryBudget(retryBudget *networking.TrafficPolicy_RetryBudget) (errs error) {
@@ -1125,6 +1131,63 @@ func validateTunnelSettings(tunnel *networking.TrafficPolicy_TunnelSettings) (er
 		errs = appendErrors(errs, fmt.Errorf("tunnel target port is invalid: %s", err))
 	}
 	return errs
+}
+
+func validateAdmissionControlPolicy(acp *networking.AdmissionControlPolicy) (errs error) {
+	if acp == nil {
+		return
+	}
+	sr := acp.GetSuccessRate()
+	if sr == nil {
+		return fmt.Errorf("admissionControl must specify a strategy (successRate)")
+	}
+	if sr.SamplingWindow != nil {
+		errs = appendErrors(errs, agent.ValidateDuration(sr.SamplingWindow))
+	}
+	if sr.Threshold != nil && (sr.Threshold.GetValue() < 0 || sr.Threshold.GetValue() > 100) {
+		errs = appendErrors(errs, fmt.Errorf("successRate threshold must be in [0, 100], got %g", sr.Threshold.GetValue()))
+	}
+	if sr.Aggression != nil && sr.Aggression.GetValue() < 1.0 {
+		errs = appendErrors(errs, fmt.Errorf("successRate aggression must be >= 1, got %g", sr.Aggression.GetValue()))
+	}
+	if sr.MaximumRejectionPercent != nil && (sr.MaximumRejectionPercent.GetValue() < 0 || sr.MaximumRejectionPercent.GetValue() > 100) {
+		errs = appendErrors(errs, fmt.Errorf("successRate maximumRejectionPercent must be in [0, 100], got %g", sr.MaximumRejectionPercent.GetValue()))
+	}
+	errs = appendErrors(errs, validateSuccessCriteria(sr.GetSuccessCriteria()))
+	return
+}
+
+// validateSuccessCriteria enforces the half-open HTTP range contract
+// (100 <= start < end <= 600, matching Envoy's admission-control HTTP status
+// bounds) and requires gRPC status names to be canonical names Istiod can
+// translate to Envoy numeric codes.
+func validateSuccessCriteria(sc *networking.SuccessCriteria) (errs error) {
+	if sc == nil {
+		return
+	}
+	if h := sc.GetHttp(); h != nil {
+		if len(h.GetStatusRanges()) == 0 {
+			errs = appendErrors(errs, fmt.Errorf("successCriteria.http must have at least one statusRange"))
+		}
+		for _, r := range h.GetStatusRanges() {
+			start, end := r.GetStart(), r.GetEnd()
+			if start < 100 || end > 600 || start >= end {
+				errs = appendErrors(errs, fmt.Errorf(
+					"successCriteria.http statusRange must satisfy 100 <= start < end <= 600, got [%d, %d)", start, end))
+			}
+		}
+	}
+	if g := sc.GetGrpc(); g != nil {
+		if len(g.GetStatusCodes()) == 0 {
+			errs = appendErrors(errs, fmt.Errorf("successCriteria.grpc must have at least one statusCode"))
+		}
+		for _, name := range g.GetStatusCodes() {
+			if _, ok := grpc.SupportedGRPCStatus[name]; !ok {
+				errs = appendErrors(errs, fmt.Errorf("successCriteria.grpc status %q is not a supported canonical gRPC status name", name))
+			}
+		}
+	}
+	return
 }
 
 func validateOutlierDetection(outlier *networking.OutlierDetection) (errs Validation) {
@@ -1362,14 +1425,15 @@ func validatePortTrafficPolicies(configNamespace string, pls []*networking.Traff
 			errs = appendErrors(errs, fmt.Errorf("portTrafficPolicy must have valid port"))
 		}
 		if t.OutlierDetection == nil && t.ConnectionPool == nil &&
-			t.LoadBalancer == nil && t.Tls == nil && t.RetryBudget == nil {
+			t.LoadBalancer == nil && t.Tls == nil && t.RetryBudget == nil && t.AdmissionControl == nil {
 			errs = appendErrors(errs, fmt.Errorf("port traffic policy must have at least one field"))
 		} else {
 			errs = appendErrors(errs, validateOutlierDetection(t.OutlierDetection),
 				validateConnectionPool(t.ConnectionPool),
 				validateLoadBalancer(t.LoadBalancer, t.OutlierDetection),
 				agent.ValidateTLS(configNamespace, t.Tls),
-				validateRetryBudget(t.RetryBudget))
+				validateRetryBudget(t.RetryBudget),
+				validateAdmissionControlPolicy(t.AdmissionControl))
 		}
 	}
 	return errs
@@ -1623,7 +1687,8 @@ var ValidateAuthorizationPolicy = RegisterValidateFunc("ValidateAuthorizationPol
 					if src.NotPrincipals != nil || src.Principals != nil || src.IpBlocks != nil ||
 						src.NotIpBlocks != nil || src.Namespaces != nil ||
 						src.NotNamespaces != nil || src.RemoteIpBlocks != nil || src.NotRemoteIpBlocks != nil ||
-						src.ServiceAccounts != nil || src.NotServiceAccounts != nil {
+						src.ServiceAccounts != nil || src.NotServiceAccounts != nil ||
+						src.TrustDomains != nil || src.NotTrustDomains != nil {
 						tcpRulesInFrom = true
 					}
 				}

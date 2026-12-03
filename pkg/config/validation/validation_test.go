@@ -211,6 +211,41 @@ func TestValidateGateway(t *testing.T) {
 	}
 }
 
+// TestValidateMetadataBansInternalAnnotations ensures user-submitted Gateway configs cannot
+// forge the internal annotations that are reserved for Istio's own controllers (e.g. the
+// k8s gateway-api controller). Regression test for the strict-gateway-merging bypass where
+// a user-set InternalGatewaySemantics/InternalServiceAccount annotation caused a cross-namespace
+// Gateway to be treated as a managed Gateway-API gateway.
+func TestValidateMetadataBansInternalAnnotations(t *testing.T) {
+	bannedAnnotations := []string{
+		constants.InternalParentNamespace,
+		constants.InternalParentNames,
+		constants.InternalGatewaySemantics,
+		constants.InternalServiceAccount,
+	}
+	validGateway := &networking.Gateway{
+		Servers: []*networking.Server{{
+			Hosts: []string{"foo.bar.com"},
+			Port:  &networking.Port{Name: "http", Number: 80, Protocol: "http"},
+		}},
+	}
+	for _, a := range bannedAnnotations {
+		t.Run(a, func(t *testing.T) {
+			_, err := ValidateGateway(config.Config{
+				Meta: config.Meta{
+					Name:        someName,
+					Namespace:   someNamespace,
+					Annotations: map[string]string{a: "whatever"},
+				},
+				Spec: validGateway,
+			})
+			if err == nil {
+				t.Fatalf("expected %q annotation to be rejected when user-set, but ValidateGateway accepted it", a)
+			}
+		})
+	}
+}
+
 func TestValidateK8sGateway(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -234,7 +269,12 @@ func TestValidateK8sGateway(t *testing.T) {
 			annotations := map[string]string{}
 			annotations[constants.InternalGatewaySemantics] = constants.GatewaySemanticsGateway
 
-			warn, err := ValidateGateway(config.Config{
+			// Use validateGatewayUnwrapped, not ValidateGateway: this test simulates a Gateway
+			// generated internally by the k8s gateway-api controller (which legitimately carries
+			// InternalGatewaySemantics), not user-submitted input. ValidateGateway's validateMetadata
+			// wrapper rejects that annotation when set by users, which is intentional and covered by
+			// TestValidateMetadataBansInternalAnnotations.
+			warn, err := validateGatewayUnwrapped(config.Config{
 				Meta: config.Meta{
 					Name:        someName,
 					Namespace:   someNamespace,
@@ -3496,6 +3536,141 @@ func TestValidateTrafficPolicy(t *testing.T) {
 			},
 			valid: false,
 		},
+		{
+			name: "valid traffic policy, admissionControl only", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						Threshold:               wrapperspb.Double(95),
+						Aggression:              wrapperspb.Double(2),
+						MaximumRejectionPercent: wrapperspb.Double(80),
+					}},
+				},
+			},
+			valid: true,
+		},
+		{
+			name: "valid traffic policy, admissionControl with sampling window", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						SamplingWindow:          &durationpb.Duration{Seconds: 10},
+						Threshold:               wrapperspb.Double(95),
+						Aggression:              wrapperspb.Double(1),
+						MinimumAttemptRate:      wrapperspb.UInt32(2),
+						MaximumRejectionPercent: wrapperspb.Double(80),
+					}},
+				},
+			},
+			valid: true,
+		},
+		{
+			name: "valid traffic policy, admissionControl with success criteria", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						Threshold: wrapperspb.Double(95),
+						SuccessCriteria: &networking.SuccessCriteria{
+							Http: &networking.SuccessCriteria_HttpCriteria{
+								StatusRanges: []*networking.SuccessCriteria_HttpCriteria_StatusRange{
+									{Start: 100, End: 300},
+									{Start: 404, End: 405},
+								},
+							},
+							Grpc: &networking.SuccessCriteria_GrpcCriteria{
+								StatusCodes: []string{"OK", "NOT_FOUND"},
+							},
+						},
+					}},
+				},
+			},
+			valid: true,
+		},
+		{
+			name: "invalid traffic policy, admissionControl with no successRate", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{},
+			},
+			valid: false,
+		},
+		{
+			name: "invalid traffic policy, admissionControl threshold > 100", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						Threshold: wrapperspb.Double(101),
+					}},
+				},
+			},
+			valid: false,
+		},
+		{
+			name: "invalid traffic policy, admissionControl aggression < 1", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						Aggression: wrapperspb.Double(0.5),
+					}},
+				},
+			},
+			valid: false,
+		},
+		{
+			name: "invalid traffic policy, admissionControl maximumRejectionPercent > 100", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						MaximumRejectionPercent: wrapperspb.Double(101),
+					}},
+				},
+			},
+			valid: false,
+		},
+		{
+			name: "invalid traffic policy, admissionControl negative sampling window", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						SamplingWindow: &durationpb.Duration{Seconds: -1},
+					}},
+				},
+			},
+			valid: false,
+		},
+		{
+			name: "invalid traffic policy, admissionControl http success criteria with no ranges", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						SuccessCriteria: &networking.SuccessCriteria{
+							Http: &networking.SuccessCriteria_HttpCriteria{},
+						},
+					}},
+				},
+			},
+			valid: false,
+		},
+		{
+			name: "invalid traffic policy, admissionControl http success criteria range not half-open", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						SuccessCriteria: &networking.SuccessCriteria{
+							Http: &networking.SuccessCriteria_HttpCriteria{
+								StatusRanges: []*networking.SuccessCriteria_HttpCriteria_StatusRange{
+									{Start: 300, End: 100},
+								},
+							},
+						},
+					}},
+				},
+			},
+			valid: false,
+		},
+		{
+			name: "invalid traffic policy, admissionControl grpc success criteria unknown status", in: &networking.TrafficPolicy{
+				AdmissionControl: &networking.AdmissionControlPolicy{
+					Strategy: &networking.AdmissionControlPolicy_SuccessRate{SuccessRate: &networking.SuccessRate{
+						SuccessCriteria: &networking.SuccessCriteria{
+							Grpc: &networking.SuccessCriteria_GrpcCriteria{
+								StatusCodes: []string{"NOT_A_REAL_STATUS"},
+							},
+						},
+					}},
+				},
+			},
+			valid: false,
+		},
 	}
 	for _, c := range cases {
 		if got := validateTrafficPolicy("", c.in).Err; (got == nil) != c.valid {
@@ -6209,6 +6384,18 @@ func TestValidateAuthorizationPolicy(t *testing.T) {
 							},
 						},
 					},
+				},
+			},
+			valid:   true,
+			Warning: false,
+		},
+		{
+			name: "deny with only trust domains is a TCP rule, no warning",
+			in: &security_beta.AuthorizationPolicy{
+				Action: security_beta.AuthorizationPolicy_DENY,
+				Rules: []*security_beta.Rule{
+					{From: []*security_beta.Rule_From{{Source: &security_beta.Source{TrustDomains: []string{"td"}}}}},
+					{From: []*security_beta.Rule_From{{Source: &security_beta.Source{NotTrustDomains: []string{"td"}}}}},
 				},
 			},
 			valid:   true,

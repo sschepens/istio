@@ -29,6 +29,7 @@ import (
 
 	envoyadmin "github.com/envoyproxy/go-control-plane/envoy/admin/v3"
 	envoycluster "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	envoyadmissioncontrol "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/admission_control/v3"
 	envoyupstreamhttp "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
 	"google.golang.org/grpc/codes"
 	wrappers "google.golang.org/protobuf/types/known/wrapperspb"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 
 	"istio.io/api/annotation"
+	istiolabel "istio.io/api/label"
 	"istio.io/istio/pilot/pkg/model"
 	xdsv3 "istio.io/istio/pilot/pkg/xds/v3"
 	"istio.io/istio/pkg/config/host"
@@ -51,11 +53,13 @@ import (
 	"istio.io/istio/pkg/test/framework/components/echo/check"
 	"istio.io/istio/pkg/test/framework/components/echo/common/deployment"
 	"istio.io/istio/pkg/test/framework/components/echo/common/ports"
+	echodeployment "istio.io/istio/pkg/test/framework/components/echo/deployment"
 	"istio.io/istio/pkg/test/framework/components/echo/echotest"
 	"istio.io/istio/pkg/test/framework/components/echo/match"
 	"istio.io/istio/pkg/test/framework/components/istio"
 	"istio.io/istio/pkg/test/framework/components/istio/ingress"
 	"istio.io/istio/pkg/test/framework/label"
+	"istio.io/istio/pkg/test/framework/resource/config/apply"
 	"istio.io/istio/pkg/test/scopes"
 	"istio.io/istio/pkg/test/util/assert"
 	"istio.io/istio/pkg/test/util/retry"
@@ -1671,6 +1675,25 @@ func destinationRuleCases(t TrafficContext) {
 
 		verifyHTTP2Keepalive(ctx, from[0], to)
 	})
+	t.NewSubTest("admissionControl in DR").Run(func(ctx framework.TestContext) {
+		if ctx.Settings().Ambient {
+			ctx.Skip("requires sidecar Envoy cluster config")
+		}
+
+		ctx.ConfigIstio().YAML(
+			t.Apps.Namespace.Name(),
+			admissionControlDestinationRule("admission-control-dr", to.Config().Service),
+		).ApplyOrFail(ctx)
+
+		from[0].CallOrFail(ctx, echo.CallOptions{
+			To:    to,
+			Port:  ports.HTTP,
+			Count: 1,
+			Check: check.OK(),
+		})
+
+		verifyAdmissionControl(ctx, from[0], to)
+	})
 }
 
 func verifyHTTP2Keepalive(t framework.TestContext, from echo.Instance, to echo.Instances) {
@@ -1732,6 +1755,82 @@ func hasHTTP2Keepalive(cfg *envoyadmin.ConfigDump, clusterName string) (bool, er
 			}
 			if keepalive.GetTimeout().GetSeconds() != 5 || keepalive.GetTimeout().GetNanos() != 0 {
 				return false, fmt.Errorf("cluster %q has unexpected HTTP/2 keepalive timeout: %v", clusterName, keepalive.GetTimeout())
+			}
+			return true, nil
+		}
+	}
+
+	return false, fmt.Errorf("cluster %q not found", clusterName)
+}
+
+// verifyAdmissionControl confirms that a DestinationRule's trafficPolicy.admissionControl is
+// translated by a real istiod into the upstream HTTP filter chain on the caller's real Envoy
+// cluster: admission_control followed by the mandatory terminal upstream_codec, with the
+// configured threshold reaching the filter's typed config end to end.
+func verifyAdmissionControl(t framework.TestContext, from echo.Instance, to echo.Instances) {
+	t.Helper()
+
+	clusterName := fmt.Sprintf("outbound|%d||%s", ports.HTTP.ServicePort, to.Config().ClusterLocalFQDN())
+	workloads := from.WorkloadsOrFail(t)
+	if len(workloads) == 0 {
+		t.Fatal("source has no workloads")
+	}
+	sidecar := workloads[0].Sidecar()
+	if sidecar == nil {
+		t.Fatal("source workload has no sidecar")
+	}
+
+	sidecar.WaitForConfigOrFail(t, func(cfg *envoyadmin.ConfigDump) (bool, error) {
+		return hasAdmissionControl(cfg, clusterName)
+	}, retry.Timeout(30*time.Second))
+}
+
+func hasAdmissionControl(cfg *envoyadmin.ConfigDump, clusterName string) (bool, error) {
+	for _, config := range cfg.GetConfigs() {
+		if config.GetTypeUrl() != "type.googleapis.com/envoy.admin.v3.ClustersConfigDump" {
+			continue
+		}
+
+		clusterDump := &envoyadmin.ClustersConfigDump{}
+		if err := config.UnmarshalTo(clusterDump); err != nil {
+			return false, err
+		}
+		for _, dynamicCluster := range clusterDump.GetDynamicActiveClusters() {
+			cluster := &envoycluster.Cluster{}
+			if err := dynamicCluster.GetCluster().UnmarshalTo(cluster); err != nil {
+				return false, err
+			}
+			if cluster.GetName() != clusterName {
+				continue
+			}
+
+			httpOptionsAny := cluster.GetTypedExtensionProtocolOptions()[xdsv3.HttpProtocolOptionsType]
+			if httpOptionsAny == nil {
+				return false, fmt.Errorf("cluster %q has no %s typed extension protocol options", clusterName, xdsv3.HttpProtocolOptionsType)
+			}
+
+			httpOptions := &envoyupstreamhttp.HttpProtocolOptions{}
+			if err := httpOptionsAny.UnmarshalTo(httpOptions); err != nil {
+				return false, err
+			}
+
+			filters := httpOptions.GetHttpFilters()
+			if len(filters) != 2 {
+				return false, fmt.Errorf("cluster %q has %d upstream http filters, want 2 (admission_control, upstream_codec)", clusterName, len(filters))
+			}
+			if filters[0].GetName() != "envoy.filters.http.admission_control" {
+				return false, fmt.Errorf("cluster %q's first upstream filter is %q, want envoy.filters.http.admission_control", clusterName, filters[0].GetName())
+			}
+			if filters[1].GetName() != "envoy.filters.http.upstream_codec" {
+				return false, fmt.Errorf("cluster %q's terminal upstream filter is %q, want envoy.filters.http.upstream_codec", clusterName, filters[1].GetName())
+			}
+
+			admissionControl := &envoyadmissioncontrol.AdmissionControl{}
+			if err := filters[0].GetTypedConfig().UnmarshalTo(admissionControl); err != nil {
+				return false, err
+			}
+			if got := admissionControl.GetSrThreshold().GetDefaultValue().GetValue(); got != 85 {
+				return false, fmt.Errorf("cluster %q admission_control threshold = %v, want 85", clusterName, got)
 			}
 			return true, nil
 		}
@@ -3653,6 +3752,28 @@ spec:
     protocol: HTTP
 `, map[string]any{"IPs": ips})
 	}
+	makeNamedSE := func(name, hostname string, ips ...string) string {
+		return tmpl.MustEvaluate(`
+apiVersion: networking.istio.io/v1
+kind: ServiceEntry
+metadata:
+  name: {{.Name}}
+spec:
+  hosts:
+  - {{.Hostname | quote}}
+  addresses:
+{{ range $ip := .IPs }}
+  - {{$ip | quote}}
+{{ end }}
+  resolution: STATIC
+  endpoints:
+  - address: "10.0.0.1"
+  ports:
+  - number: 80
+    name: http
+    protocol: HTTP
+`, map[string]any{"Name": name, "Hostname": hostname, "IPs": ips})
+	}
 	ipv4 := []string{"1.2.3.4", "1.2.3.5"}
 	ipv6 := []string{"1234:1234:1234::1234:1234:1234", "1235:1235:1235::1235:1235:1235"}
 	dummyLocalhostServer := "127.0.0.1"
@@ -3754,6 +3875,145 @@ spec:
 				},
 			})
 		}
+	}
+	// Workloads opting in to Delta NDS through proxy metadata receive incremental name table updates.
+	// A dedicated StatefulSet, since restarting t.Apps.StatefulSet would affect other tests.
+	const deltaNDSSvc, deltaNDSStatefulSetSvc = "delta-nds", "delta-nds-sts"
+	deltaNDSApps := echodeployment.New(t, t.AllClusters().Configs()...).WithConfig(echo.Config{
+		Namespace: t.Apps.Namespace,
+		Service:   deltaNDSSvc,
+		Ports:     t.Apps.A[0].Config().Ports,
+		Subsets: []echo.SubsetConfig{{
+			Labels: map[string]string{istiolabel.SidecarInject.Name: "true"},
+			Annotations: map[string]string{
+				annotation.ProxyConfig.Name: `{"proxyMetadata": {"ISTIO_META_DELTA_NDS": "true", "ISTIO_DELTA_XDS": "true"}}`,
+			},
+		}},
+	}).WithConfig(echo.Config{
+		Namespace:      t.Apps.Namespace,
+		Service:        deltaNDSStatefulSetSvc,
+		ServiceAccount: true,
+		Headless:       true,
+		StatefulSet:    true,
+		Ports:          ports.Headless(),
+		Subsets:        []echo.SubsetConfig{{}},
+	}).BuildOrFail(t)
+	deltaNDSClients := match.ServiceName(
+		echo.NamespacedName{Name: deltaNDSSvc, Namespace: t.Apps.Namespace}).GetMatches(deltaNDSApps)
+	deltaNDSStatefulSets := match.ServiceName(
+		echo.NamespacedName{Name: deltaNDSStatefulSetSvc, Namespace: t.Apps.Namespace}).GetMatches(deltaNDSApps)
+	newDNSAsserts := func(ctx framework.TestContext, client echo.Instance) (
+		resolvesTo func(hostname string, expected ...string), doesNotResolve func(hostname string),
+	) {
+		lookup := func(hostname string, checker echo.Checker) {
+			ctx.Helper()
+			retry.UntilSuccessOrFail(ctx, func() error {
+				_, err := client.Call(echo.CallOptions{
+					Scheme:  scheme.DNS,
+					Count:   1,
+					Address: hostname + "?&protocol=udp",
+					Check:   checker,
+				})
+				return err
+			}, retry.Timeout(30*time.Second))
+		}
+		resolvesTo = func(hostname string, expected ...string) {
+			ctx.Helper()
+			lookup(hostname, func(result echo.CallResult, callErr error) error {
+				if callErr != nil {
+					return callErr
+				}
+				if len(result.Responses) == 0 {
+					return fmt.Errorf("no DNS responses for %s", hostname)
+				}
+				for _, response := range result.Responses {
+					if got := sets.New(response.Body()...); !got.Equals(sets.New(expected...)) {
+						return fmt.Errorf("DNS %s: wanted %v, got %v", hostname, expected, response.Body())
+					}
+				}
+				return nil
+			})
+		}
+		doesNotResolve = func(hostname string) {
+			ctx.Helper()
+			lookup(hostname, check.Error())
+		}
+		return
+	}
+	for _, client := range append(flatten(t.Apps.VM, t.Apps.A, t.Apps.Tproxy), deltaNDSClients...) {
+		t.NewSubTest(fmt.Sprintf("incremental/%s/%s", client.Config().Service, client.Config().Cluster.StableName())).Run(
+			func(ctx framework.TestContext) {
+				v4, _ := getSupportedIPFamilies(t, client)
+				ipA, ipB, ipBUpdated := "1.2.4.1", "1.2.4.2", "1.2.4.3"
+				if !v4 {
+					ipA, ipB, ipBUpdated = "2001:db8::1", "2001:db8::2", "2001:db8::3"
+				}
+				const hostA = "delta-a.fake.service.local"
+				const hostB = "delta-b.fake.service.local"
+
+				resolvesTo, doesNotResolve := newDNSAsserts(ctx, client)
+
+				entryA := ctx.ConfigIstio().YAML(t.Apps.Namespace.Name(), makeNamedSE("delta-nds-a", hostA, ipA))
+				entryA.ApplyOrFail(ctx)
+				resolvesTo(hostA, ipA)
+
+				entryB := ctx.ConfigIstio().YAML(t.Apps.Namespace.Name(), makeNamedSE("delta-nds-b", hostB, ipB))
+				entryB.ApplyOrFail(ctx, apply.NoCleanup)
+				resolvesTo(hostB, ipB)
+				resolvesTo(hostA, ipA)
+
+				ctx.ConfigIstio().YAML(t.Apps.Namespace.Name(), makeNamedSE("delta-nds-b", hostB, ipBUpdated)).
+					ApplyOrFail(ctx, apply.NoCleanup)
+				resolvesTo(hostB, ipBUpdated)
+				resolvesTo(hostA, ipA)
+
+				entryB.DeleteOrFail(ctx)
+				doesNotResolve(hostB)
+				resolvesTo(hostA, ipA)
+			})
+	}
+	// A headless service has one name table resource whose per-pod names change with its endpoints.
+	for _, client := range deltaNDSClients {
+		name := fmt.Sprintf("incremental-headless/%s/%s", client.Config().Service, client.Config().Cluster.StableName())
+		t.NewSubTest(name).Run(
+			func(ctx framework.TestContext) {
+				resolvesTo, _ := newDNSAsserts(ctx, client)
+				local := match.Cluster(client.Config().Cluster).GetMatches(deltaNDSStatefulSets)
+				if len(local) != 1 {
+					ctx.Fatalf("expected one %s instance in cluster %s, got %d",
+						deltaNDSStatefulSetSvc, client.Config().Cluster.Name(), len(local))
+				}
+				fqdn := local[0].Config().ClusterLocalFQDN()
+				// The service name resolves to every pod in the client's network, the pod name only to its own.
+				current := func() (podHost string, podIPs, svcIPs []string) {
+					ctx.Helper()
+					wl := local[0].WorkloadsOrFail(ctx)
+					if len(wl) != 1 {
+						ctx.Fatalf("expected one %s pod, got %d", deltaNDSStatefulSetSvc, len(wl))
+					}
+					for _, inst := range deltaNDSStatefulSets {
+						if inst.Config().Cluster.NetworkName() == client.Config().Cluster.NetworkName() {
+							svcIPs = append(svcIPs, inst.WorkloadsOrFail(ctx).Addresses()...)
+						}
+					}
+					return wl[0].PodName() + "." + fqdn, wl[0].Addresses(), svcIPs
+				}
+
+				podHost, podIPs, svcIPs := current()
+				resolvesTo(podHost, podIPs...)
+				resolvesTo(fqdn, svcIPs...)
+
+				// The restarted pod keeps its name and usually gets a new IP.
+				if err := local[0].Restart(); err != nil {
+					ctx.Fatalf("failed to restart %s: %v", deltaNDSStatefulSetSvc, err)
+				}
+				newPodHost, newPodIPs, newSvcIPs := current()
+				if sets.New(newPodIPs...).Equals(sets.New(podIPs...)) {
+					ctx.Logf("pod %s kept IPs %v across the restart", newPodHost, podIPs)
+				}
+				resolvesTo(newPodHost, newPodIPs...)
+				resolvesTo(fqdn, newSvcIPs...)
+			})
 	}
 	svcCases := []struct {
 		name     string
@@ -4129,6 +4389,23 @@ spec:
         http2KeepAlive:
           interval: 15s
           timeout: 5s
+---
+`, name, app)
+}
+
+func admissionControlDestinationRule(name, app string) string {
+	return fmt.Sprintf(`apiVersion: networking.istio.io/v1
+kind: DestinationRule
+metadata:
+  name: %s
+spec:
+  host: %s
+  trafficPolicy:
+    tls:
+      mode: DISABLE
+    admissionControl:
+      successRate:
+        threshold: 85
 ---
 `, name, app)
 }

@@ -43,6 +43,7 @@ import (
 	"istio.io/istio/pkg/config/host"
 	"istio.io/istio/pkg/config/protocol"
 	"istio.io/istio/pkg/log"
+	"istio.io/istio/pkg/slices"
 	"istio.io/istio/pkg/spiffe"
 	"istio.io/istio/pkg/util/protomarshal"
 	"istio.io/istio/pkg/wellknown"
@@ -135,18 +136,32 @@ func (configgen *ConfigGeneratorImpl) buildWaypointInboundClusters(
 	return clusters
 }
 
-// `inbound-vip||hostname|port`. EDS routing to the internal listener for each pod in the VIP.
+// waypointVIPClusterKind distinguishes generated HTTP and TCP clusters,
+// including both variants of a port whose protocol is unknown.
+type waypointVIPClusterKind string
+
+const (
+	waypointVIPTCP  waypointVIPClusterKind = "tcp"
+	waypointVIPHTTP waypointVIPClusterKind = "http"
+)
+
+// `inbound-vip|port|kind[/subset]|hostname`. EDS routing to the internal listener for each pod in the VIP.
 func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 	proxy *model.Proxy,
 	svc *model.Service,
 	port model.Port,
-	subset string,
+	kind waypointVIPClusterKind,
+	subsetName string,
 	mesh *meshconfig.MeshConfig,
 	policy *networking.TrafficPolicy,
 	drConfig *config.Config,
 ) *cluster.Cluster {
 	// TODO: is this enough? Probably since we validate no extra listeners are present in the conversion layer
 	terminate := isAmbientEastWestGateway(proxy)
+	subset := string(kind)
+	if subsetName != "" {
+		subset += "/" + subsetName
+	}
 	clusterName := model.BuildSubsetKey(model.TrafficDirectionInboundVIP, subset, svc.Hostname, port.Port)
 
 	var localCluster *clusterWrapper
@@ -172,6 +187,9 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 		// DynamicDNS uses a custom cluster type and has the same cluster for HTTP and TLS protocols
 		localCluster = cb.buildDFPCluster(clusterName, svc, &port)
 	}
+	if localCluster == nil {
+		return nil
+	}
 
 	// Ensure VIP cluster has services metadata for stats filter usage
 	im := getOrCreateIstioMetadata(localCluster.cluster)
@@ -185,8 +203,8 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 	svcMetaList := im.Fields["services"].GetListValue()
 	svcMetaList.Values = append(svcMetaList.Values, buildServiceMetadata(svc))
 
-	// Apply DestinationRule configuration for the service
-	connectionPool, outlierDetection, loadBalancer, tls, proxyProtocol, retryBudget := selectTrafficPolicyComponents(policy)
+	// Apply DestinationRule configuration for the service.
+	connectionPool, outlierDetection, loadBalancer, tls, proxyProtocol, retryBudget, admissionControl := selectTrafficPolicyComponents(policy)
 	// Add applicable metadata to the cluster to identify which config is applied for tooling
 	if policy != nil {
 		util.AddConfigInfoMetadata(localCluster.cluster.Metadata, drConfig.Meta)
@@ -221,6 +239,12 @@ func (cb *ClusterBuilder) buildWaypointInboundVIPCluster(
 	// For these policies, we have the standard logic apply
 	cb.applyConnectionPool(mesh, localCluster, connectionPool, retryBudget)
 	cb.applyH2Upgrade(localCluster, &port, mesh, connectionPool)
+	// Waypoint admission control is scoped to the generated inbound VIP HTTP
+	// cluster. All callers routed through the same service/port/subset cluster
+	// intentionally share its success-rate history and rejection decisions.
+	if kind == waypointVIPHTTP {
+		applyAdmissionControlPolicy(localCluster, admissionControl)
+	}
 	applyOutlierDetection(nil, localCluster.cluster, outlierDetection)
 
 	// Unless the svc resolution type is DynamicDNS, we apply the LB settings
@@ -357,30 +381,30 @@ func (cb *ClusterBuilder) buildWaypointInboundVIP(proxy *model.Proxy, svcs map[h
 			if isAmbientEastWestGateway(proxy) {
 				// East-west gateways don't respect DestinationRule, so don't read it here
 				// TODO: Confirm this decision
-				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp", mesh, nil, nil))
+				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, waypointVIPTCP, "", mesh, nil, nil))
 				continue
 			}
 			cfg := cb.sidecarScope.DestinationRule(model.TrafficDirectionInbound, proxy, svc.Hostname).GetRule()
 			dr := CastDestinationRule(cfg)
 			policy, _ := util.GetPortLevelTrafficPolicy(dr.GetTrafficPolicy(), port)
 			if port.Protocol.IsUnsupported() || port.Protocol.IsTCP() {
-				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp", mesh, policy, cfg))
+				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, waypointVIPTCP, "", mesh, policy, cfg))
 			}
 			if port.Protocol.IsUnsupported() || port.Protocol.IsHTTP() {
-				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "http", mesh, policy, cfg))
+				clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, waypointVIPHTTP, "", mesh, policy, cfg))
 			}
 			for _, ss := range dr.GetSubsets() {
 				policy = util.MergeSubsetTrafficPolicy(dr.GetTrafficPolicy(), ss.GetTrafficPolicy(), port)
 				if port.Protocol.IsUnsupported() || port.Protocol.IsTCP() {
-					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "tcp/"+ss.Name, mesh, policy, cfg))
+					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, waypointVIPTCP, ss.Name, mesh, policy, cfg))
 				}
 				if port.Protocol.IsUnsupported() || port.Protocol.IsHTTP() {
-					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, "http/"+ss.Name, mesh, policy, cfg))
+					clusters = append(clusters, cb.buildWaypointInboundVIPCluster(proxy, svc, *port, waypointVIPHTTP, ss.Name, mesh, policy, cfg))
 				}
 			}
 		}
 	}
-	return clusters
+	return slices.FilterInPlace(clusters, func(c *cluster.Cluster) bool { return c != nil })
 }
 
 // buildInnerConnectOriginateCluster creates a cluster that innitiate inner HBONE tunnel of double-HBONE.
