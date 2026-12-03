@@ -229,6 +229,13 @@ if [[ -z "${SKIP_BUILD:-}" ]]; then
   crane copy "${WASM_REGISTRY}/wasm/header-injector:0.0.1" "$registry_url/testing/wasm/header-injector:0.0.1" --insecure
   crane copy "${WASM_REGISTRY}/wasm/header-injector:0.0.2" "$registry_url/testing/wasm/header-injector:0.0.2" --insecure
 
+  # Build native fixtures only for suites that use them. They must track the proxy's Envoy ABI.
+  case "${PARAMS[*]}" in
+    *telemetry*|*ambient*|test.integration|*test.integration.kube*)
+      make -C "${ROOT}/samples/dynamic_modules/header_injector" push HUB="${registry_url}/testing"
+      ;;
+  esac
+
   # Make "kind-registry" resolvable in IPv6 cluster
   if [[ "$KIND_IP_FAMILY" == "ipv6" ]]; then
     kind_registry_ip=$(docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{if eq $k "kind"}}{{.GlobalIPv6Address}}{{end}}{{end}}' kind-registry)

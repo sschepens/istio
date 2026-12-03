@@ -1,0 +1,3 @@
+# This fixture must fail platform selection before the agent looks for a module.
+FROM scratch
+LABEL description="Empty image for testing rejection of an unsupported architecture"
